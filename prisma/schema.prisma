@@ -1,0 +1,409 @@
+// Corporate Retreat — Prisma schema (see ARCHITECTURE.md §6).
+// Conventions (§4.4): cuid ids, createdAt/updatedAt, onDelete Cascade on children,
+// @@index on every FK + common query path, enums for status/type/role, money as Int cents.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ---------- Auth (standard NextAuth v5 / Auth.js Prisma adapter models) ----------
+model User {
+  id              String               @id @default(cuid())
+  name            String?
+  email           String?              @unique
+  emailVerified   DateTime?
+  image           String?
+  accounts        Account[]
+  sessions        Session[]
+  orgMembers      OrgMember[]
+  tripMembers     TripMember[]
+  expenses        Expense[]
+  loyaltyAccounts UserLoyaltyAccount[]
+  createdAt       DateTime             @default(now())
+  updatedAt       DateTime             @updatedAt
+}
+
+model Account {
+  id                String  @id @default(cuid())
+  userId            String
+  type              String
+  provider          String
+  providerAccountId String
+  refresh_token     String?
+  access_token      String?
+  expires_at        Int?
+  token_type        String?
+  scope             String?
+  id_token          String?
+  session_state     String?
+  user              User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([provider, providerAccountId])
+  @@index([userId])
+}
+
+model Session {
+  id           String   @id @default(cuid())
+  sessionToken String   @unique
+  userId       String
+  expires      DateTime
+  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+}
+
+model VerificationToken {
+  identifier String
+  token      String
+  expires    DateTime
+
+  @@unique([identifier, token])
+}
+
+// ---------- Org tier ----------
+model Organization {
+  id            String          @id @default(cuid())
+  name          String
+  aiBudgetCents Int             @default(500) // per-org AI spend ceiling
+  members       OrgMember[]
+  costCenters   CostCenter[]
+  trips         Trip[]
+  policies      ExpensePolicy[]
+  exportBatches ExportBatch[]
+  aiOutputs     AiOutput[]
+  createdAt     DateTime        @default(now())
+  updatedAt     DateTime        @updatedAt
+}
+
+enum OrgRole {
+  ADMIN
+  FINANCE
+  MANAGER
+  TRAVELER
+}
+
+model OrgMember {
+  id           String       @id @default(cuid())
+  orgId        String
+  org          Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  userId       String
+  user         User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  role         OrgRole      @default(TRAVELER)
+  reportsToId  String? // self-relation: this member's manager
+  reportsTo    OrgMember?   @relation("Reporting", fields: [reportsToId], references: [id], onDelete: SetNull)
+  reports      OrgMember[]  @relation("Reporting")
+  costCenterId String?
+  costCenter   CostCenter?  @relation(fields: [costCenterId], references: [id], onDelete: SetNull)
+  createdAt    DateTime     @default(now())
+  updatedAt    DateTime     @updatedAt
+
+  @@unique([orgId, userId])
+  @@index([orgId])
+  @@index([userId])
+  @@index([reportsToId])
+  @@index([costCenterId])
+}
+
+model CostCenter {
+  id        String       @id @default(cuid())
+  orgId     String
+  org       Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  name      String
+  code      String // e.g. "ENG-100", used in exports
+  members   OrgMember[]
+  trips     Trip[]
+  expenses  Expense[]
+  createdAt DateTime     @default(now())
+  updatedAt DateTime     @updatedAt
+
+  @@unique([orgId, code])
+  @@index([orgId])
+}
+
+// ---------- Trip tier ----------
+enum TripType {
+  BUSINESS_TRIP
+  CONFERENCE
+  TRADE_SHOW
+  TEAM_RETREAT
+}
+
+enum TripRole {
+  ORGANIZER
+  ATTENDEE
+}
+
+model Trip {
+  id               String       @id @default(cuid())
+  orgId            String
+  org              Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  name             String
+  type             TripType     @default(BUSINESS_TRIP)
+  startDate        DateTime
+  endDate          DateTime
+  destination      String
+  venueName        String? // conference center / office
+  venueAddress     String?
+  eventName        String? // "AWS re:Invent 2026"
+  registrationConf String? // registration confirmation code
+  boothNumber      String? // trade shows
+  budgetCents      Int?
+  carNudgeDismissed Boolean     @default(false)
+  costCenterId     String?
+  costCenter       CostCenter?  @relation(fields: [costCenterId], references: [id], onDelete: SetNull)
+  members          TripMember[]
+  flights          Flight[]
+  lodgings         Lodging[]
+  rentalCars       RentalCar[]
+  expenses         Expense[]
+  createdAt        DateTime     @default(now())
+  updatedAt        DateTime     @updatedAt
+
+  @@index([orgId])
+  @@index([costCenterId])
+}
+
+model TripMember {
+  id        String   @id @default(cuid())
+  tripId    String
+  trip      Trip     @relation(fields: [tripId], references: [id], onDelete: Cascade)
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  role      TripRole @default(ATTENDEE)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([tripId, userId])
+  @@index([tripId])
+  @@index([userId])
+}
+
+// ---------- Expenses ----------
+enum ExpenseStatus {
+  DRAFT
+  SUBMITTED
+  APPROVED
+  REJECTED
+  EXPORTED
+}
+
+enum ExpenseCategory {
+  AIRFARE
+  LODGING
+  MEALS
+  GROUND_TRANSPORT
+  RENTAL_CAR
+  FUEL
+  REGISTRATION
+  MILEAGE
+  PER_DIEM
+  ENTERTAINMENT
+  SUPPLIES
+  OTHER
+}
+
+model Expense {
+  id            String          @id @default(cuid())
+  tripId        String
+  trip          Trip            @relation(fields: [tripId], references: [id], onDelete: Cascade)
+  userId        String // submitter
+  user          User            @relation(fields: [userId], references: [id], onDelete: Cascade)
+  costCenterId  String?
+  costCenter    CostCenter?     @relation(fields: [costCenterId], references: [id], onDelete: SetNull)
+  category      ExpenseCategory
+  vendor        String
+  amountCents   Int // in `currency` units
+  currency      String          @default("USD") // ISO 4217
+  spentAt       DateTime
+  description   String?
+  receiptId     String?         @unique
+  receipt       Receipt?        @relation(fields: [receiptId], references: [id], onDelete: SetNull)
+  mileage       Float? // miles, for MILEAGE category
+  perDiemDay    DateTime? // date covered, for PER_DIEM category
+  status        ExpenseStatus   @default(DRAFT)
+  policyFlags   String[] // e.g. ["RECEIPT_REQUIRED_MISSING", "LODGING_OVER_MAX"]
+  approverId    String? // OrgMember id who approved/rejected
+  approvedAt    DateTime?
+  rejectionNote String?
+  exportBatchId String?
+  exportBatch   ExportBatch?    @relation(fields: [exportBatchId], references: [id], onDelete: SetNull)
+  createdAt     DateTime        @default(now())
+  updatedAt     DateTime        @updatedAt
+
+  @@index([tripId])
+  @@index([userId])
+  @@index([costCenterId])
+  @@index([status])
+  @@index([exportBatchId])
+}
+
+model Receipt {
+  id          String   @id @default(cuid())
+  blobUrl     String // Vercel Blob URL of the image
+  contentType String
+  ocrOutputId String? // AiOutput id of the OCR run, if any
+  expense     Expense?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+}
+
+model ExpensePolicy {
+  id                       String       @id @default(cuid())
+  orgId                    String
+  org                      Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  receiptRequiredOverCents Int          @default(2500) // receipts required above $25
+  perDiemRateCents         Int          @default(7500) // daily meal per-diem
+  maxNightlyLodgingCents   Int          @default(30000)
+  mileageRateCentsPerMile  Int          @default(67) // IRS-style rate, cents/mile
+  createdAt                DateTime     @default(now())
+  updatedAt                DateTime     @updatedAt
+
+  @@unique([orgId]) // one policy per org (v1)
+}
+
+// ---------- Export ----------
+enum ExportFormat {
+  CSV
+  CONCUR
+  EXPENSIFY
+  QUICKBOOKS
+}
+
+model ExportBatch {
+  id        String       @id @default(cuid())
+  orgId     String
+  org       Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  actorId   String // userId who ran the export
+  format    ExportFormat
+  blobUrl   String // generated file in Blob storage
+  expenses  Expense[] // expenses included (now status EXPORTED)
+  createdAt DateTime     @default(now())
+  updatedAt DateTime     @updatedAt
+
+  @@index([orgId])
+}
+
+// ---------- Travel bookings ----------
+model Flight {
+  id               String   @id @default(cuid())
+  tripId           String
+  trip             Trip     @relation(fields: [tripId], references: [id], onDelete: Cascade)
+  userId           String // whose booking
+  airline          String
+  flightNumber     String
+  departAirport    String // IATA
+  arriveAirport    String
+  departAt         DateTime
+  arriveAt         DateTime
+  confirmationCode String?
+  costCents        Int?
+  loyaltyProgramId String?
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  @@index([tripId])
+  @@index([userId])
+}
+
+model Lodging {
+  id               String   @id @default(cuid())
+  tripId           String
+  trip             Trip     @relation(fields: [tripId], references: [id], onDelete: Cascade)
+  userId           String
+  name             String
+  address          String?
+  checkIn          DateTime
+  checkOut         DateTime
+  confirmationCode String?
+  nightlyRateCents Int?
+  totalCostCents   Int?
+  loyaltyProgramId String?
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  @@index([tripId])
+  @@index([userId])
+}
+
+model RentalCar {
+  id               String   @id @default(cuid())
+  tripId           String
+  trip             Trip     @relation(fields: [tripId], references: [id], onDelete: Cascade)
+  userId           String
+  vendor           String // "Hertz"
+  pickupAt         DateTime
+  dropoffAt        DateTime
+  pickupLocation   String
+  dropoffLocation  String?
+  confirmationCode String?
+  costCents        Int?
+  loyaltyProgramId String?
+  expenseId        String? // auto-created linked Expense, if any
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  @@index([tripId])
+  @@index([userId])
+}
+
+// ---------- Loyalty ----------
+enum LoyaltyKind {
+  AIRLINE
+  HOTEL
+  RENTAL_CAR
+}
+
+model LoyaltyProgram {
+  id        String               @id @default(cuid())
+  name      String // "United MileagePlus"
+  kind      LoyaltyKind
+  accounts  UserLoyaltyAccount[]
+  createdAt DateTime             @default(now())
+  updatedAt DateTime             @updatedAt
+}
+
+model UserLoyaltyAccount {
+  id           String         @id @default(cuid())
+  userId       String
+  user         User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+  programId    String
+  program      LoyaltyProgram @relation(fields: [programId], references: [id], onDelete: Cascade)
+  memberNumber String
+  statusTier   String?
+  createdAt    DateTime       @default(now())
+  updatedAt    DateTime       @updatedAt
+
+  @@unique([userId, programId])
+  @@index([userId])
+}
+
+// ---------- AI spend ledger ----------
+enum AiOutputStatus {
+  QUEUED
+  RUNNING
+  READY
+  FAILED
+}
+
+model AiOutput {
+  id         String         @id @default(cuid())
+  orgId      String
+  org        Organization   @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  kind       String // "receipt_ocr" | "report_summary"
+  model      String // model id used
+  status     AiOutputStatus @default(QUEUED)
+  costCents  Int            @default(0)
+  inputRef   String? // e.g. Receipt id
+  resultJson Json?
+  error      String?
+  createdAt  DateTime       @default(now())
+  updatedAt  DateTime       @updatedAt
+
+  @@index([orgId])
+  @@index([orgId, status])
+}
