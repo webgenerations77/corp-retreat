@@ -1,0 +1,7 @@
+# Belt-and-suspenders guard against `vercel --prod` uploading local secrets.
+# Deploy ONLY via git push to main; never run `vercel --prod` (it ignores .gitignore).
+.env
+.env*.local
+.env.production
+node_modules
+.next
